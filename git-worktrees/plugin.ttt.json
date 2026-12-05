@@ -1,0 +1,15 @@
+{
+  "name": "git-worktrees",
+  "displayName": "Git Worktrees",
+  "description": "List Git worktrees and open one in the current TTT window",
+  "version": "0.4.0",
+  "entry": "init.lua",
+  "api": 1,
+  "permissions": {
+    "commands": true,
+    "keybindings": true,
+    "editor.read": true,
+    "input": true,
+    "system.exec": ["git", "du", "stat"]
+  }
+}
