@@ -45,28 +45,20 @@ local function read_clipboard()
 end
 
 local function ask_selection()
-  local range = editor.selection()
-  local selection = range.active and editor.selection_text() or ""
   local path = editor.file_path()
-  local directory, source
-  if selection ~= "" then
-    if not path or path:sub(1, 1) ~= "/" then
-      ttt.notify("Give the file a path before asking OpenCode.", "warn")
-      return
-    end
-    directory = path:match("^(.*)/[^/]+$")
-    if directory == "" then directory = "/" end
-    source = string.format("%s:%d:%d–%d:%d",
-      path, range.start_line, range.start_col, range.end_line, range.end_col)
-  elseif editor.line_count() == 0 and ttt.exec_command then
+  local directory, source, selection
+  if editor.line_count() == 0 then
     -- Not a buffer tab (Markdown Preview, a diff or another panel): its
-    -- selection lives in the panel, not the editor buffer, so
-    -- editor.selection() cannot see it. editor.copy puts the panel
-    -- selection on the clipboard (like Ctrl+C); read it back. The
-    -- line_count guard keeps this out of buffer tabs, where editor.copy
-    -- with no selection would copy the whole current line instead.
+    -- selection lives in the panel, not the editor buffer. Do not consult
+    -- editor.selection() here at all: for content tabs the editor pane
+    -- keeps the previous buffer tab's selection object, so it can report
+    -- a stale source fragment (with ActiveCursor at 0,0). Instead,
+    -- editor.copy puts the panel selection on the clipboard (like Ctrl+C);
+    -- read it back. The line_count check is what keeps this out of buffer
+    -- tabs, where editor.copy with no selection would copy the whole
+    -- current line instead.
     local before = read_clipboard()
-    ttt.exec_command("editor.copy")
+    if ttt.exec_command then ttt.exec_command("editor.copy") end
     local copied = read_clipboard()
     if copied == before or not copied:find("%S") then
       ttt.notify("No selection in this panel. Drag to select text first, then Ctrl+K A.", "warn")
@@ -75,8 +67,20 @@ local function ask_selection()
     selection = copied
     source = tostring(path) .. " (panel selection)"
   else
-    ttt.notify("Select text in the editor first. In Markdown Preview and other panels, use Ctrl+K A in that tab instead.", "warn")
-    return
+    local range = editor.selection()
+    selection = range.active and editor.selection_text() or ""
+    if selection == "" then
+      ttt.notify("Select text in the editor first. In Markdown Preview and other panels, use Ctrl+K A in that tab instead.", "warn")
+      return
+    end
+    if not path or path:sub(1, 1) ~= "/" then
+      ttt.notify("Give the file a path before asking OpenCode.", "warn")
+      return
+    end
+    directory = path:match("^(.*)/[^/]+$")
+    if directory == "" then directory = "/" end
+    source = string.format("%s:%d:%d–%d:%d",
+      path, range.start_line, range.start_col, range.end_line, range.end_col)
   end
   local new_title = "TTT: " .. editor.file_name():gsub("%c", " ")
   local items = directory and { { id = new_session, label = "New session in this project" } } or {}
