@@ -44,6 +44,12 @@ local function read_clipboard()
   return ok and text or ""
 end
 
+local function process_cwd()
+  local ok, pwd = pcall(system.env, "PWD")
+  if ok and type(pwd) == "string" and pwd:sub(1, 1) == "/" then return pwd end
+  return nil
+end
+
 local function ask_selection(from_clipboard)
   local path = editor.file_path()
   local directory, source, selection, kind
@@ -98,6 +104,15 @@ local function ask_selection(from_clipboard)
     source = string.format("%s:%d:%d–%d:%d",
       path, range.start_line, range.start_col, range.end_line, range.end_col)
     kind = " (editor buffer)"
+  end
+  -- Panel/clipboard modes do not know the source file. Fall back to the
+  -- directory TTT was launched from so the dialog can still offer a new
+  -- session in that project; if it does not resolve (see below), the
+  -- dialog drops back to listing recent sessions across projects.
+  local guessed = false
+  if not directory then
+    directory = process_cwd()
+    guessed = directory ~= nil
   end
   local new_title = "TTT: " .. editor.file_name():gsub("%c", " ")
   local items = directory and { { id = new_session, label = "New session in this project" } } or {}
@@ -209,6 +224,7 @@ local function ask_selection(from_clipboard)
       panel = view
       view:label(source)
       view:input({
+        margin_top = 1,
         placeholder = "What should OpenCode do with the selected text?",
         autofocus = true,
         wrap = true,
@@ -216,11 +232,11 @@ local function ask_selection(from_clipboard)
         on_change = function(text) prompt = text end,
         on_submit = submit,
       })
-      view:label(status)
+      view:label({ text = status, margin_top = 1 })
       -- height = 1: an hstack without a fixed height measures as a grow
       -- child and would split the dialog's spare height with the list,
       -- pushing the sessions far below the buttons.
-      view:hstack({ gap = 2, height = 1, render = function(actions)
+      view:hstack({ gap = 2, height = 1, margin_top = 1, render = function(actions)
         actions:button({ label = "Send", on_click = submit })
         if cursor then
           actions:button({ label = "Load more", on_click = function()
@@ -230,6 +246,7 @@ local function ask_selection(from_clipboard)
       end })
       if project or listed then
         view:list({
+          margin_top = 1,
           items = items,
           active = selected,
           badge_right = true,
@@ -245,8 +262,8 @@ local function ask_selection(from_clipboard)
   if not opened then return end
 
   if not directory then
-    -- Panel selection: the source file is not known, so there is no
-    -- project to resolve or start a new session in. List recent sessions.
+    -- Panel selection with no launch directory either: list recent
+    -- sessions across projects, with no new-session entry.
     load_page()
     return
   end
@@ -254,6 +271,17 @@ local function ask_selection(from_clipboard)
     if closing then return end
     if not response or type(response.project) ~= "table"
         or type(response.project.id) ~= "string" or type(response.project.directory) ~= "string" then
+      if guessed then
+        -- The launch directory is not an OpenCode project: drop the
+        -- new-session entry and list recent sessions instead.
+        directory = nil
+        for i = #items, 1, -1 do
+          if items[i].id == new_session then table.remove(items, i) end
+        end
+        labels[new_session] = nil
+        load_page()
+        return
+      end
       loading = false
       update(err or "OpenCode could not resolve this project.")
       return

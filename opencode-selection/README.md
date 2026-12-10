@@ -11,9 +11,10 @@ Markdown Preview is the exception — its widget owns the selection, so
 `editor.copy` cannot reach it. There, select the text, copy it with `Ctrl+C`,
 then run **Ask about clipboard** (`Ctrl+K V`), which sends whatever is on the
 clipboard. Because the source file is not known in a panel tab, the dialog
-lists recent sessions across projects (with their directories as badges) and
-offers no **New session** entry; run the command from the source tab to start
-a new session in its project.
+resolves the project from the directory TTT was launched in and offers
+**New session in this project** there; if that directory is not an OpenCode
+project, it lists recent sessions across projects instead (with their
+directories as badges) and offers no **New session** entry.
 
 ## Requirements
 
