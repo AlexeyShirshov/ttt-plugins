@@ -150,7 +150,10 @@ local function ask_selection(from_clipboard)
   local new_title = "TTT: " .. editor.file_name():gsub("%c", " ")
   local items = directory and { { id = new_session, label = "New session in this project" } } or {}
   local labels = directory and { [new_session] = items[1].label } or {}
-  local prompt, selected, cursor, project = "", nil, nil, nil
+  -- New session is the default target: typing a prompt and pressing
+  -- Enter (or Ctrl+Enter, which the input widget also treats as submit)
+  -- creates it without first picking a session in the list.
+  local prompt, selected, cursor, project = "", directory and new_session or nil, nil, nil
   local panel, request, closing
   local new_session_id, new_session_created
   local loading, sending = true, false
@@ -189,13 +192,15 @@ local function ask_selection(from_clipboard)
       end
       local next_cursor = response.cursor and response.cursor.next
       cursor = type(next_cursor) == "string" and next_cursor ~= cursor and next_cursor or nil
+      if not selected and items[1] then selected = items[1].id end
       update(selected and ("To: " .. labels[selected]) or "Choose a session, then Send.")
     end)
   end
 
   local function submit()
     if sending or loading then return end
-    if (directory and not project) or not selected or not prompt:find("%S") then
+    if (directory and not project) or not selected or (selected == new_session and not project)
+        or not prompt:find("%S") then
       update("Choose a session and enter a prompt.")
       return
     end
@@ -312,6 +317,7 @@ local function ask_selection(from_clipboard)
           if items[i].id == new_session then table.remove(items, i) end
         end
         labels[new_session] = nil
+        selected = nil
         load_page()
         return
       end

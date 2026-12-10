@@ -38,7 +38,10 @@ sessions, create a session, and queue a prompt.
    palette. The **Ask OpenCode** dialog shows the file and range. To send
    text you copied anywhere with `Ctrl+C` instead, use `Ctrl+K`, then `V`
    (**Ask about clipboard**).
-3. Enter a prompt.
-4. Choose an existing session or **New session in this project**. Select
-   **Load more** if the session you want isn't on the first page.
-5. Select **Send**. TTT shows the session ID when OpenCode accepts the prompt.
+3. Enter a prompt. **New session in this project** is preselected, so
+   pressing `Enter` or `Ctrl+Enter` right away creates that session and
+   sends the prompt.
+4. Or choose an existing session first. Select **Load more** if the session
+   you want isn't on the first page.
+5. Select **Send** (or press `Enter`/`Ctrl+Enter` in the prompt field).
+   TTT shows the session ID when OpenCode accepts the prompt.
