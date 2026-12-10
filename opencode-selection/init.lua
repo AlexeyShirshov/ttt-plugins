@@ -154,6 +154,26 @@ local function ask_selection(from_clipboard)
   -- Enter (or Ctrl+Enter, which the input widget also treats as submit)
   -- creates it without first picking a session in the list.
   local prompt, selected, cursor, project = "", directory and new_session or nil, nil, nil
+  -- The session title comes from the user's prompt (first non-empty
+  -- line, whitespace collapsed, truncated), not the file name.
+  local function session_title()
+    for line in (prompt .. "\n"):gmatch("(.-)\n") do
+      local t = line:gsub("%c", " "):gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
+      if t ~= "" then
+        local runes, cut = 0, nil
+        for i = 1, #t do
+          local b = t:byte(i)
+          if b < 0x80 or b >= 0xC0 then
+            runes = runes + 1
+            if runes == 81 then cut = i; break end
+          end
+        end
+        if cut then t = t:sub(1, cut - 1) .. "…" end
+        return t
+      end
+    end
+    return new_title
+  end
   local panel, request, closing
   local new_session_id, new_session_created
   local loading, sending = true, false
@@ -241,7 +261,7 @@ local function ask_selection(from_clipboard)
       send()
       return
     end
-    local session = { id = draft.session_id, title = new_title, location = { directory = project.directory } }
+    local session = { id = draft.session_id, title = session_title(), location = { directory = project.directory } }
     api("post", "/api/session", session, function(response, err)
       if not response or type(response.data) ~= "table" or response.data.id ~= draft.session_id then
         sending = false
