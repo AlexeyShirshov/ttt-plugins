@@ -8,9 +8,10 @@ range.
 Selections made in a panel tab instead of the editor buffer are sent too:
 in that tab `Ctrl+K A` copies the panel selection and uses the copied text.
 Markdown Preview is the exception — its widget owns the selection, so
-`editor.copy` cannot reach it. There, select the text, copy it with `Ctrl+C`,
-then run **Ask about clipboard** (`Ctrl+K V`), which sends whatever is on the
-clipboard. Because the source file is not known in a panel tab, the dialog
+`editor.copy` cannot reach it. There, select the text and copy it with
+`Ctrl+C` first; `Ctrl+K A` then uses the text this session last copied that
+way (the dialog shows it as a clipboard selection). **Ask about clipboard**
+(`Ctrl+K V`) remains for sending whatever is on the clipboard as-is. Because the source file is not known in a panel tab, the dialog
 resolves the project from the directory TTT was launched in and offers
 **New session in this project** there; if that directory is not an OpenCode
 project, it lists recent sessions across projects instead (with their

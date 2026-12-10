@@ -44,6 +44,31 @@ local function read_clipboard()
   return ok and text or ""
 end
 
+-- Widgets that own their selection (Markdown Preview's markdown widget)
+-- are not reached by editor.copy, but a manual Ctrl+C does copy them.
+-- Remember what the last Ctrl+C copied in this session so Ctrl+K A in a
+-- panel can use it: capture the clipboard shortly after the keypress
+-- (the host copy lands after this listener runs) and keep it only if it
+-- actually changed.
+local last_copied = nil
+local ok_events, events = pcall(require, "ttt.events")
+if ok_events and events and events.on and ttt.set_timeout then
+  local function capture(before, attempt)
+    ttt.set_timeout(attempt == 1 and 100 or 150, function()
+      local now = read_clipboard()
+      if now ~= before and now:find("%S") then
+        last_copied = now
+      elseif attempt < 3 then
+        capture(before, attempt + 1)
+      end
+    end)
+  end
+  events.on("key.press", function(ev)
+    if ev.key == "Ctrl-C" then capture(read_clipboard(), 1) end
+    return false
+  end)
+end
+
 local function process_cwd()
   local ok, pwd = pcall(system.env, "PWD")
   if ok and type(pwd) == "string" and pwd:sub(1, 1) == "/" then return pwd end
@@ -73,21 +98,29 @@ local function ask_selection(from_clipboard)
     -- a stale source fragment (with ActiveCursor at 0,0). Instead,
     -- editor.copy puts the panel selection on the clipboard (like Ctrl+C);
     -- read it back. Widgets that own their selection (Markdown Preview's
-    -- markdown widget) are not reached by editor.copy — for those the user
-    -- copies with Ctrl+C and uses Ask about clipboard (Ctrl+K V) instead.
+    -- markdown widget) are not reached by editor.copy — for those, fall
+    -- back to the text the user's last Ctrl+C copied in this session.
     -- The line_count check is what keeps this out of buffer tabs, where
     -- editor.copy with no selection would copy the whole current line
     -- instead.
     local before = read_clipboard()
     if ttt.exec_command then ttt.exec_command("editor.copy") end
     local copied = read_clipboard()
-    if copied == before or not copied:find("%S") then
-      ttt.notify("No panel selection copied. In Markdown Preview, copy the selected text with Ctrl+C, then Ctrl+K V.", "warn")
+    if copied ~= before and copied:find("%S") then
+      selection = copied
+      source = tostring(path) .. " (panel selection)"
+      kind = ""
+    elseif last_copied and copied == last_copied then
+      -- editor.copy could not reach the selection (e.g. Markdown
+      -- Preview), but the user's last Ctrl+C in this session copied it
+      -- and the clipboard still holds exactly that text.
+      selection = copied
+      source = "clipboard"
+      kind = " (copied text)"
+    else
+      ttt.notify("No selection copied. Select text, copy it with Ctrl+C, then press Ctrl+K A.", "warn")
       return
     end
-    selection = copied
-    source = tostring(path) .. " (panel selection)"
-    kind = ""
   else
     local range = editor.selection()
     selection = range.active and editor.selection_text() or ""
