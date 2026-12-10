@@ -44,33 +44,49 @@ local function read_clipboard()
   return ok and text or ""
 end
 
-local function ask_selection()
+local function ask_selection(from_clipboard)
   local path = editor.file_path()
-  local directory, source, selection
-  if editor.line_count() == 0 then
+  local directory, source, selection, kind
+  if from_clipboard then
+    selection = read_clipboard()
+    if not selection:find("%S") then
+      ttt.notify("Clipboard is empty — copy text first (Ctrl+C), then Ctrl+K V.", "warn")
+      return
+    end
+    if editor.line_count() > 0 and path and path:sub(1, 1) == "/" then
+      directory = path:match("^(.*)/[^/]+$")
+      if directory == "" then directory = "/" end
+    end
+    source = "clipboard"
+    kind = " (copied text)"
+  elseif editor.line_count() == 0 then
     -- Not a buffer tab (Markdown Preview, a diff or another panel): its
     -- selection lives in the panel, not the editor buffer. Do not consult
     -- editor.selection() here at all: for content tabs the editor pane
     -- keeps the previous buffer tab's selection object, so it can report
     -- a stale source fragment (with ActiveCursor at 0,0). Instead,
     -- editor.copy puts the panel selection on the clipboard (like Ctrl+C);
-    -- read it back. The line_count check is what keeps this out of buffer
-    -- tabs, where editor.copy with no selection would copy the whole
-    -- current line instead.
+    -- read it back. Widgets that own their selection (Markdown Preview's
+    -- markdown widget) are not reached by editor.copy — for those the user
+    -- copies with Ctrl+C and uses Ask about clipboard (Ctrl+K V) instead.
+    -- The line_count check is what keeps this out of buffer tabs, where
+    -- editor.copy with no selection would copy the whole current line
+    -- instead.
     local before = read_clipboard()
     if ttt.exec_command then ttt.exec_command("editor.copy") end
     local copied = read_clipboard()
     if copied == before or not copied:find("%S") then
-      ttt.notify("No selection in this panel. Drag to select text first, then Ctrl+K A.", "warn")
+      ttt.notify("No panel selection copied. In Markdown Preview, copy the selected text with Ctrl+C, then Ctrl+K V.", "warn")
       return
     end
     selection = copied
     source = tostring(path) .. " (panel selection)"
+    kind = ""
   else
     local range = editor.selection()
     selection = range.active and editor.selection_text() or ""
     if selection == "" then
-      ttt.notify("Select text in the editor first. In Markdown Preview and other panels, use Ctrl+K A in that tab instead.", "warn")
+      ttt.notify("Select text in the editor first. In panels, use Ctrl+K A there, or copy text (Ctrl+C) and use Ctrl+K V.", "warn")
       return
     end
     if not path or path:sub(1, 1) ~= "/" then
@@ -81,6 +97,7 @@ local function ask_selection()
     if directory == "" then directory = "/" end
     source = string.format("%s:%d:%d–%d:%d",
       path, range.start_line, range.start_col, range.end_line, range.end_col)
+    kind = " (editor buffer)"
   end
   local new_title = "TTT: " .. editor.file_name():gsub("%c", " ")
   local items = directory and { { id = new_session, label = "New session in this project" } } or {}
@@ -134,7 +151,7 @@ local function ask_selection()
       update("Choose a session and enter a prompt.")
       return
     end
-    local text = prompt .. "\n\nSelected text from " .. source .. (directory and " (editor buffer)" or "") .. ":\n" .. selection
+    local text = prompt .. "\n\nSelected text from " .. source .. kind .. ":\n" .. selection
     if selected == new_session and not new_session_id then
       new_session_id = "ses_ttt_" .. crypto.uuid()
     end
@@ -247,6 +264,12 @@ local function ask_selection()
 end
 
 ttt.register({
-  commands = { { id = "opencode.askSelection", title = "Ask about selection", handler = ask_selection } },
-  keybindings = { { key = "ctrl+k a", command = "opencode.askSelection" } },
+  commands = {
+    { id = "opencode.askSelection", title = "Ask about selection", handler = function() ask_selection(false) end },
+    { id = "opencode.askClipboard", title = "Ask about clipboard", handler = function() ask_selection(true) end },
+  },
+  keybindings = {
+    { key = "ctrl+k a", command = "opencode.askSelection" },
+    { key = "ctrl+k v", command = "opencode.askClipboard" },
+  },
 })

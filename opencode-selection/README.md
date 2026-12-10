@@ -5,13 +5,15 @@ project, or start a new session in the project. The prompt includes your
 instructions, the text from the editor buffer, and the file path and selection
 range.
 
-Selections made in a panel tab instead of the editor buffer — for example
-dragging over rendered text in Markdown Preview — are sent too: in that tab
-`Ctrl+K A` copies the panel selection (the same way `Ctrl+C` would) and uses
-the copied text. Because the source file is not known there, the dialog lists
-recent sessions across projects (with their directories as badges) and offers
-no **New session** entry; run the command from the source tab to start a new
-session in its project.
+Selections made in a panel tab instead of the editor buffer are sent too:
+in that tab `Ctrl+K A` copies the panel selection and uses the copied text.
+Markdown Preview is the exception — its widget owns the selection, so
+`editor.copy` cannot reach it. There, select the text, copy it with `Ctrl+C`,
+then run **Ask about clipboard** (`Ctrl+K V`), which sends whatever is on the
+clipboard. Because the source file is not known in a panel tab, the dialog
+lists recent sessions across projects (with their directories as badges) and
+offers no **New session** entry; run the command from the source tab to start
+a new session in its project.
 
 ## Requirements
 
@@ -31,7 +33,9 @@ sessions, create a session, and queue a prompt.
 
 1. Open a file with a path and select the text you want to send.
 2. Press `Ctrl+K`, then `A`, or run **Ask about selection** from the command
-   palette. The **Ask OpenCode** dialog shows the file and range.
+   palette. The **Ask OpenCode** dialog shows the file and range. To send
+   text you copied anywhere with `Ctrl+C` instead, use `Ctrl+K`, then `V`
+   (**Ask about clipboard**).
 3. Enter a prompt.
 4. Choose an existing session or **New session in this project**. Select
    **Load more** if the session you want isn't on the first page.
