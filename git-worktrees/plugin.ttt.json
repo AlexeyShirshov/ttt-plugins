@@ -2,7 +2,7 @@
   "name": "git-worktrees",
   "displayName": "Git Worktrees",
   "description": "List Git worktrees and open one in the current TTT window",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "entry": "init.lua",
   "api": 1,
   "permissions": {
