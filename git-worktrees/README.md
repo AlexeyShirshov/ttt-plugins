@@ -26,6 +26,12 @@ last modification time, removal eligibility, and path. It opens with the most
 recently modified worktrees first. Press `M` to sort by modification time, `C`
 by creation time, or `S` by size. Press the same key again to reverse the order.
 
+The **Branch** column is as wide as the longest branch name in the list, and
+the line under the table shows the selected worktree's full branch and path,
+so a long name is never hidden. Right-click a row (or press `Shift+Enter`) to
+open a menu with **Open**, **Copy commit**, **Copy path**, **Copy branch**, and
+**Delete worktree**.
+
 ## How `Can remove?` is calculated
 
 The column shows the first applicable result from these checks:

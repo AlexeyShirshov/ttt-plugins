@@ -186,6 +186,8 @@ local function show_table(entries, current, directory, session)
   local selected = entries[1]
   local sort_field, descending = "modified", true
   local path_width = 40
+  local branch_width = 20
+  local status_width = 6
   for index, entry in ipairs(entries) do
     entry.index = index
     visible[index] = entry
@@ -211,8 +213,14 @@ local function show_table(entries, current, directory, session)
     local status = entry.bare and "bare" or entry.prunable and "prunable" or (entry.status_prefix .. "…")
     local pending = (entry.bare or entry.prunable) and "—" or "…"
     path_width = math.max(path_width, #entry.path)
+    entry.branch_label = entry.bare and "—" or branch
+    branch_width = math.max(branch_width, #entry.branch_label)
+    -- Widest status this row can show once inspection finishes ("unknown" is
+    -- the longest status word), so the column fits the data instead of a fixed 25.
+    local widest_status = (entry.bare or entry.prunable) and "prunable" or entry.status_prefix .. "unknown"
+    status_width = math.max(status_width, #widest_status)
     entry.row = {
-      entry.bare and "—" or branch, status, entry.HEAD or "—", pending, pending, pending,
+      entry.branch_label, status, entry.HEAD or "—", pending, pending, pending,
       entry.remove_block or "…", entry.path:gsub("%c", " "),
     }
   end
@@ -263,6 +271,41 @@ local function show_table(entries, current, directory, session)
       return
     end
     open_worktree(entry.path)
+  end
+
+  local function copy_text(text, what)
+    if not ttt.clipboard_write then
+      ttt.notify("Copying is not available in this TTT version.", "warn")
+      return false
+    end
+    local ok, err = pcall(ttt.clipboard_write, text)
+    if not ok then
+      ttt.notify("Could not copy " .. what .. ": " .. tostring(err), "error")
+      return false
+    end
+    return true
+  end
+
+  local function copy_entry(entry, command)
+    if not entry or entry.removed then return end
+    selected = entry
+    if command == "copy_commit" then
+      if not entry.HEAD or entry.HEAD == "" then
+        ttt.notify("No commit to copy for this worktree.", "warn")
+      elseif copy_text(entry.HEAD, "commit") then
+        ttt.notify("Copied commit: " .. entry.HEAD)
+      end
+    elseif command == "copy_path" then
+      if copy_text(entry.path, "path") then
+        ttt.notify("Copied path: " .. entry.path:gsub("%c", " "))
+      end
+    elseif command == "copy_branch" then
+      if not entry.branch then
+        ttt.notify("This worktree is not on a branch.", "warn")
+      elseif copy_text(entry.branch_label, "branch") then
+        ttt.notify("Copied branch: " .. entry.branch_label:gsub("%c", " "))
+      end
+    end
   end
 
   local function remove_entry(entry)
@@ -338,7 +381,7 @@ local function show_table(entries, current, directory, session)
   local opened = ttt.open_dialog({
     title = "Git Worktrees",
     width = 200,
-    height = math.min(30, #entries + 4),
+    height = math.min(30, #entries + 5),
     on_event = function(event)
       if event.type == "key" and event.key == "Delete" then
         remove_entry(selected)
@@ -359,7 +402,7 @@ local function show_table(entries, current, directory, session)
         end })
         return
       end
-      local actions = busy and "Removing…" or "Enter opens · Del removes"
+      local actions = busy and "Removing…" or "Enter opens · Del removes · Right-click menu"
       view:label(string.format("%d worktrees · %s · %s %s · M/C/S sort",
         #visible, actions, sort_labels[sort_field], descending and "↓" or "↑"))
       local displayed, rows, styles, selected_index = {}, {}, {}, 1
@@ -371,8 +414,8 @@ local function show_table(entries, current, directory, session)
       end
       view:table({
         columns = {
-          { label = "Branch", width = 20 },
-          { label = "Status", width = 25 },
+          { label = "Branch", width = branch_width },
+          { label = "Status", width = status_width },
           { label = "Commit", width = 12 },
           { label = "Size", width = 8, align = "right" },
           { label = "Created", width = 19 },
@@ -387,19 +430,35 @@ local function show_table(entries, current, directory, session)
         rows = rows,
         row_styles = styles,
         selected = selected_index,
-        on_select = function(index) selected = displayed[index] end,
+        on_select = function(index) selected = displayed[index]; redraw() end,
         on_activate = function(index) activate(displayed[index]) end,
         key_commands = { m = "modified", c = "created", s = "size" },
+        node_menu = {
+          { label = "Open", command = "open" },
+          { label = "Copy commit", command = "copy_commit" },
+          { label = "Copy path", command = "copy_path" },
+          { label = "Copy branch", command = "copy_branch" },
+          { separator = true },
+          { label = "Delete worktree", command = "remove" },
+        },
         on_command = function(command, index)
           if command == "open" then
             activate(displayed[index])
           elseif command == "remove" then
             remove_entry(displayed[index])
+          elseif command:sub(1, 5) == "copy_" then
+            copy_entry(displayed[index], command)
           elseif sort_labels[command] then
             sort_by(command)
           end
         end,
       })
+      if selected then
+        view:label({
+          text = selected.branch_label .. " · " .. selected.path:gsub("%c", " "),
+          style = "muted",
+        })
+      end
     end,
     on_close = function()
       closed = true
