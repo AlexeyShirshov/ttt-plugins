@@ -15,13 +15,29 @@ way (the dialog shows it as a clipboard selection). **Ask about clipboard**
 resolves the project from the directory TTT was launched in and offers
 **New session in this project** there; if that directory is not an OpenCode
 project, it lists recent sessions across projects instead (with their
-directories as badges) and offers no **New session** entry.
+directories as badges) and offers no **New session** entry. The same
+fallback applies in the editor when the file's directory is no longer known
+to OpenCode, for example after its worktree was deleted.
 
 ## Requirements
 
 - [TTT](https://github.com/eugenioenko/ttt) v1.14.0 (tested version).
-- [OpenCode V2](https://opencode.ai/docs/), with `opencode` on TTT's `PATH`
-  and its background service available.
+- [OpenCode V2](https://opencode.ai/docs/), with its background service
+  available. `opencode` should be on the `PATH` of the shell that launches
+  TTT and be V2: a V1 binary (1.x) has no `api` command and cannot work.
+  If `opencode` on `PATH` is missing or is V1, the plugin asks for approval
+  to run `~/.opencode/bin/opencode` (the official install location)
+  instead, and reports the detected version when neither is V2. A failed
+  request shows OpenCode's own error message rather than a guess.
+
+## Diagnostics
+
+The plugin logs binary resolution and failed requests to TTT's **OUTPUT**
+bottom panel (lines prefixed `[opencode-selection]`; open it via the bottom
+panel tabs or **Output: Show Panel** in the command palette). Selection and
+prompt text is never logged. OpenCode's own CLI log,
+`~/.local/share/opencode/log/opencode.log`, records the exact `api`
+invocations when the V2 binary runs.
 
 ## Install
 

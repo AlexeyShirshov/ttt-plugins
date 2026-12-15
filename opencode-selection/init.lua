@@ -5,10 +5,65 @@ local system = require("ttt.system")
 
 local new_session = "new"
 
+-- Binary used for every API call. Starts as a PATH lookup; ensure_opencode
+-- replaces it with ~/.opencode/bin/opencode (with the user's approval) when
+-- "opencode" is not on the PATH of the shell that launched TTT.
+local resolved_bin = "opencode"
+
 local function url_encode(value)
   return (value:gsub("[^%w%-%._~]", function(char)
     return string.format("%%%02X", char:byte())
   end))
+end
+
+local function first_line(text)
+  if type(text) ~= "string" then return "" end
+  for line in (text .. "\n"):gmatch("(.-)\n") do
+    local trimmed = line:gsub("^%s+", ""):gsub("%s+$", "")
+    if trimmed ~= "" then return trimmed end
+  end
+  return ""
+end
+
+local function truncate(text, limit)
+  if #text <= limit then return text end
+  local cut = limit
+  while cut > 1 do
+    local b = text:byte(cut + 1)
+    if not b or b < 0x80 or b >= 0xC0 then break end
+    cut = cut - 1
+  end
+  return text:sub(1, cut) .. "…"
+end
+
+-- Turns a failed CLI run into a message worth showing. The CLI prints the
+-- server's error body (JSON with a "message") on stdout and its own failure
+-- ("HTTP 404 Not Found", a spawn error, a stack trace's first line) on
+-- stderr; either is far more actionable than guessing at the cause.
+local function api_error(result)
+  if result.timed_out then return "OpenCode timed out." end
+  local detail
+  if type(result.stdout) == "string" and result.stdout ~= "" then
+    local ok, decoded = pcall(json.decode, result.stdout)
+    if ok and type(decoded) == "table" then
+      detail = decoded
+      if type(decoded.message) == "string" and decoded.message ~= "" then
+        return decoded.message, decoded
+      end
+    end
+  end
+  local line = truncate(first_line(result.stderr), 180)
+  if line ~= "" then return "OpenCode request failed: " .. line, detail end
+  if detail and type(detail._tag) == "string" then
+    return "OpenCode request failed: " .. detail._tag, detail
+  end
+  return "OpenCode request failed. Check that opencode is on TTT's PATH and its service is available.", detail
+end
+
+-- Diagnostics go to TTT's OUTPUT panel (prefixed [opencode-selection]);
+-- the plugin never logs selection or prompt text, only paths and errors.
+local function plog(level, message)
+  if ttt.log then pcall(ttt.log, level, message) end
 end
 
 local function api(method, path, body, done)
@@ -24,9 +79,11 @@ local function api(method, path, body, done)
     args[#args + 1] = data
   end
 
-  system.exec_async("opencode", args, { timeout_ms = 20000, max_output_bytes = 2 * 1024 * 1024 }, function(result)
+  system.exec_async(resolved_bin, args, { timeout_ms = 20000, max_output_bytes = 2 * 1024 * 1024 }, function(result)
     if result.exit_code ~= 0 then
-      done(nil, result.timed_out and "OpenCode timed out." or "OpenCode request failed. Check that opencode is on TTT's PATH and its service is available.")
+      local err, detail = api_error(result)
+      plog("error", resolved_bin .. " " .. method .. " " .. path .. " failed (exit " .. tostring(result.exit_code) .. "): " .. err)
+      done(nil, err, detail)
       return
     end
     local ok, response = pcall(json.decode, result.stdout)
@@ -35,6 +92,117 @@ local function api(method, path, body, done)
       return
     end
     done(response)
+  end)
+end
+
+-- True when the binary could not be started at all (TTT reports spawn
+-- failures with exit_code -1 and the OS error on stderr), as opposed to the
+-- CLI running and the request failing.
+local function spawn_not_found(result)
+  if result.timed_out or result.cancelled then return false end
+  local stderr = result.stderr or ""
+  return stderr:find("executable file not found", 1, true) ~= nil
+    or stderr:find("no such file or directory", 1, true) ~= nil
+end
+
+-- OpenCode V1 (1.x) has no `api` subcommand: invoked with one it prints
+-- its help text (logo, then "opencode completion") to stderr and exits 1.
+local function looks_like_v1(result)
+  local text = (result.stdout or "") .. "\n" .. (result.stderr or "")
+  return text:find("opencode completion", 1, true) ~= nil
+    or text:find("generate shell completion script", 1, true) ~= nil
+end
+
+local function binary_version(binary, cb)
+  local handle = system.exec_async(binary, { "--version" },
+    { timeout_ms = 10000, max_output_bytes = 64 * 1024 }, function(result)
+      cb(result.exit_code == 0 and first_line(result.stdout) or "")
+    end)
+  if handle == nil then cb("") end
+end
+
+local opencode_resolved = false
+
+-- Resolves the OpenCode binary before the dialog opens: request_exec shows
+-- TTT's own approval dialog, which cannot be shown while ours is up. PATH
+-- is tried first; when it misses (no binary, or a V1 binary without the
+-- `api` command), the official install location under ~/.opencode/bin is
+-- offered for approval instead. done(bin) on success, done(nil, message)
+-- when no usable V2 binary exists; `why` explains the PATH failure for
+-- that final message.
+local function ensure_opencode(done)
+  if opencode_resolved then
+    done(resolved_bin)
+    return
+  end
+  local function probe(binary, on_result)
+    local handle, exec_err = system.exec_async(binary, { "api", "get", "/api/info" },
+      { timeout_ms = 15000, max_output_bytes = 1024 * 1024 }, on_result)
+    if handle == nil then
+      done(nil, "OpenCode could not be started: " .. tostring(exec_err))
+    end
+  end
+  local function try_candidate(why)
+    local ok_home, home = pcall(system.env, "HOME")
+    if not ok_home or type(home) ~= "string" or home == "" then
+      done(nil, why .. "$HOME is not set, so the usual install location cannot be probed. Add opencode to the PATH of the shell that launches TTT.")
+      return
+    end
+    local candidate = home:gsub("/+$", "") .. "/.opencode/bin/opencode"
+    local hint = "Add ~/.opencode/bin to the PATH of the shell that launches TTT."
+    if not system.request_exec then
+      done(nil, why .. "TTT cannot approve a binary by path. " .. hint)
+      return
+    end
+    plog("warn", why .. "Trying " .. candidate .. " instead.")
+    local asked, req_err = system.request_exec(candidate, function(granted)
+      if not granted then
+        done(nil, why .. "Access to " .. candidate .. " was denied. " .. hint)
+        return
+      end
+      probe(candidate, function(r2)
+        if r2.exit_code == 0 then
+          resolved_bin = candidate
+          opencode_resolved = true
+          plog("info", "using " .. candidate)
+          done(candidate)
+        elseif spawn_not_found(r2) then
+          done(nil, why .. "The approved binary at " .. candidate .. " could not be started (" .. truncate(first_line(r2.stderr), 120) .. "). " .. hint)
+        elseif looks_like_v1(r2) then
+          binary_version(candidate, function(v)
+            done(nil, why .. candidate .. " is also OpenCode V1" .. (v ~= "" and " (version " .. v .. ")" or "") .. ", which has no `api` command. Upgrade OpenCode to V2. " .. hint)
+          end)
+        else
+          -- Runs and talks to a service; request failures surface as before.
+          resolved_bin = candidate
+          opencode_resolved = true
+          done(candidate)
+        end
+      end)
+    end)
+    if asked == nil then
+      done(nil, why .. "Access to " .. candidate .. " could not be requested: " .. tostring(req_err) .. ". " .. hint)
+    end
+  end
+  probe("opencode", function(result)
+    if result.exit_code == 0 then
+      opencode_resolved = true
+      done(resolved_bin)
+      return
+    end
+    if spawn_not_found(result) then
+      try_candidate("OpenCode was not found on TTT's PATH. ")
+      return
+    end
+    if looks_like_v1(result) then
+      binary_version("opencode", function(v)
+        try_candidate("OpenCode V2 is required, but `opencode` on TTT's PATH is V1" .. (v ~= "" and " (version " .. v .. ")" or "") .. ", which has no `api` command. ")
+      end)
+      return
+    end
+    -- The binary runs; a service/HTTP failure surfaces on the real request.
+    opencode_resolved = true
+    done(resolved_bin)
   end)
 end
 
@@ -75,7 +243,7 @@ local function process_cwd()
   return nil
 end
 
-local function ask_selection(from_clipboard)
+local function ask_selection_inner(from_clipboard)
   local path = editor.file_path()
   local directory, source, selection, kind
   if from_clipboard then
@@ -325,13 +493,18 @@ local function ask_selection(from_clipboard)
     load_page()
     return
   end
-  api("get", "/api/location?location%5Bdirectory%5D=" .. url_encode(directory), nil, function(response, err)
+  api("get", "/api/location?location%5Bdirectory%5D=" .. url_encode(directory), nil, function(response, err, detail)
     if closing then return end
     if not response or type(response.project) ~= "table"
         or type(response.project.id) ~= "string" or type(response.project.directory) ~= "string" then
-      if guessed then
-        -- The launch directory is not an OpenCode project: drop the
-        -- new-session entry and list recent sessions instead.
+      local location_missing = (detail and detail._tag == "LocationNotFoundError")
+        or (err and err:find("Location not found", 1, true))
+      if guessed or location_missing then
+        -- The directory is not an OpenCode location (the launch directory
+        -- never became a project, or the file's directory no longer exists,
+        -- e.g. a deleted worktree): drop the new-session entry and list
+        -- recent sessions instead.
+        plog("warn", "location not found for " .. directory .. "; listing recent sessions instead")
         directory = nil
         for i = #items, 1, -1 do
           if items[i].id == new_session then table.remove(items, i) end
@@ -347,6 +520,16 @@ local function ask_selection(from_clipboard)
     end
     project = response.project
     load_page()
+  end)
+end
+
+local function ask_selection(from_clipboard)
+  ensure_opencode(function(bin, err)
+    if not bin then
+      ttt.notify(err or "OpenCode is not available.", "error")
+      return
+    end
+    ask_selection_inner(from_clipboard)
   end)
 end
 
