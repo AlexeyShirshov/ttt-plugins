@@ -5,15 +5,43 @@ local system = require("ttt.system")
 
 local new_session = "new"
 
+-- HTTP client for the OpenCode V1 transport (see api_v1 below). The module
+-- table is empty when the network.http permission is not granted, and the
+-- require itself fails on TTT versions without the network API.
+local ok_net, net = pcall(require, "ttt.net")
+if not ok_net or type(net) ~= "table" then net = nil end
+
 -- Binary used for every API call. Starts as a PATH lookup; ensure_opencode
 -- replaces it with ~/.opencode/bin/opencode (with the user's approval) when
 -- "opencode" is not on the PATH of the shell that launched TTT.
 local resolved_bin = "opencode"
 
+-- Transport flavour of the resolved binary: "v2" talks `opencode api` to
+-- the V2 background service; "v1" talks HTTP to a local `opencode serve`
+-- process spawned for the occasion (V1 has no `api` command).
+local opencode_mode = "v2"
+
 local function url_encode(value)
   return (value:gsub("[^%w%-%._~]", function(char)
     return string.format("%%%02X", char:byte())
   end))
+end
+
+local function url_decode(value)
+  value = value:gsub("%+", " ")
+  return (value:gsub("%%(%x%x)", function(hex)
+    return string.char(tonumber(hex, 16))
+  end))
+end
+
+local function parse_query(query)
+  local params = {}
+  if type(query) ~= "string" or query == "" then return params end
+  for pair in query:gmatch("[^&]+") do
+    local key, value = pair:match("^([^=]*)=(.*)$")
+    if key then params[url_decode(key)] = url_decode(value) end
+  end
+  return params
 end
 
 local function first_line(text)
@@ -34,6 +62,27 @@ local function truncate(text, limit)
     cut = cut - 1
   end
   return text:sub(1, cut) .. "…"
+end
+
+-- Standard base64. crypto.base64_encode where available; the pure-Lua
+-- fallback keeps older TTT versions (no helper) working for the short
+-- Basic-auth credentials built below.
+local function base64_encode(data)
+  if crypto and crypto.base64_encode then return crypto.base64_encode(data) end
+  local chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  local out, i = {}, 1
+  while i <= #data do
+    local a = data:byte(i)
+    local b = data:byte(i + 1)
+    local c = data:byte(i + 2)
+    local n = a * 65536 + (b or 0) * 256 + (c or 0)
+    out[#out + 1] = chars:sub(math.floor(n / 262144) % 64 + 1, math.floor(n / 262144) % 64 + 1)
+      .. chars:sub(math.floor(n / 4096) % 64 + 1, math.floor(n / 4096) % 64 + 1)
+      .. (b and chars:sub(math.floor(n / 64) % 64 + 1, math.floor(n / 64) % 64 + 1) or "=")
+      .. (c and chars:sub(n % 64 + 1, n % 64 + 1) or "=")
+    i = i + 3
+  end
+  return table.concat(out)
 end
 
 -- Turns a failed CLI run into a message worth showing. The CLI prints the
@@ -66,7 +115,267 @@ local function plog(level, message)
   if ttt.log then pcall(ttt.log, level, message) end
 end
 
-local function api(method, path, body, done)
+-- The directory TTT was launched from, or nil when $PWD is unusable.
+-- (Up here because the V1 server spawn below uses it as its cwd.)
+local function process_cwd()
+  local ok, pwd = pcall(system.env, "PWD")
+  if ok and type(pwd) == "string" and pwd:sub(1, 1) == "/" then return pwd end
+  return nil
+end
+
+-- OpenCode V1 transport -----------------------------------------------------
+-- V1 (1.x) has no `api` command, but the same binary serves an HTTP API
+-- (`opencode serve`). ensure_v1_server spawns one on a random loopback
+-- port with a random password (OPENCODE_SERVER_PASSWORD) and talks to it
+-- through ttt.net; api_v1 translates the dialog's V2-shaped requests
+-- onto the V1 endpoints and shapes the replies back. The server is
+-- reused across calls and killed by TTT when the plugin is unloaded.
+
+local v1_proc, v1_base, v1_password
+local v1_starting = nil
+
+local function v1_headers()
+  return {
+    Authorization = "Basic " .. base64_encode("opencode:" .. tostring(v1_password)),
+    ["Content-Type"] = "application/json",
+  }
+end
+
+local function ensure_v1_server(done)
+  if v1_base then done(true); return end
+  if v1_starting then
+    v1_starting[#v1_starting + 1] = done
+    return
+  end
+  if not (net and net.get_async and net.post_async) then
+    done(false, "OpenCode V1 support needs TTT's HTTP API (the network.http permission for 127.0.0.1). Reinstall or re-approve the plugin, or upgrade OpenCode to V2.")
+    return
+  end
+  if not system.spawn then
+    done(false, "OpenCode V1 was found, but this TTT version cannot spawn a local OpenCode server. Upgrade TTT, or upgrade OpenCode to V2.")
+    return
+  end
+
+  v1_starting = { done }
+  v1_password = (crypto.random_bytes and crypto.random_bytes(16)) or crypto.uuid()
+  -- A random ephemeral-range port: V1 treats --port 0 as its default
+  -- (4096), which a running V1 TUI/server may already hold.
+  local port_seed = (crypto.random_bytes and crypto.random_bytes(2)) or crypto.uuid():gsub("%D", ""):sub(-4)
+  local v1_port = tostring(20000 + ((tonumber(port_seed, 16) or 0) % 20000))
+  local stdout_buf, stderr_tail = "", ""
+  local settled = false
+
+  local function finish(ok, err)
+    if settled then return end
+    settled = true
+    local callbacks = v1_starting
+    v1_starting = nil
+    if not ok then v1_base, v1_proc, v1_password = nil, nil, nil end
+    for _, cb in ipairs(callbacks or {}) do cb(ok, err) end
+  end
+
+  local function schedule(fn)
+    if ttt.set_timeout then ttt.set_timeout(500, fn) else fn() end
+  end
+
+  local poll_health
+  poll_health = function(attempts)
+    if settled then return end
+    net.get_async(v1_base .. "/global/health", { headers = v1_headers() }, function(resp)
+      if settled then return end
+      if resp and resp.status == 200 then
+        plog("info", "OpenCode V1 server ready at " .. v1_base)
+        finish(true)
+      elseif attempts > 0 then
+        schedule(function() poll_health(attempts - 1) end)
+      else
+        finish(false, "The OpenCode V1 server at " .. tostring(v1_base) .. " did not become ready. " .. truncate(first_line(stderr_tail), 120))
+      end
+    end)
+  end
+
+  local proc, spawn_err = system.spawn(resolved_bin, {
+    args = { "serve", "--hostname", "127.0.0.1", "--port", v1_port },
+    cwd = process_cwd(),
+    env = { OPENCODE_SERVER_PASSWORD = v1_password },
+    on_stdout = function(chunk)
+      stdout_buf = stdout_buf .. chunk
+      local port = stdout_buf:match("listening on http://127%.0%.0%.1:(%d+)")
+      if port and not settled and not v1_base then
+        v1_base = "http://127.0.0.1:" .. port
+        poll_health(40)
+      end
+    end,
+    on_stderr = function(chunk)
+      stderr_tail = (stderr_tail .. chunk):sub(-512)
+    end,
+    on_exit = function(code)
+      if v1_starting and not settled then
+        finish(false, "The OpenCode V1 server exited (code " .. tostring(code) .. ") before listening: " .. truncate(first_line(stderr_tail), 180))
+      elseif v1_base then
+        plog("warn", "OpenCode V1 server exited (code " .. tostring(code) .. "); the next request starts a new one")
+        v1_base, v1_proc, v1_password = nil, nil, nil
+      end
+    end,
+  })
+  if not proc then
+    finish(false, "The OpenCode V1 server could not be started: " .. tostring(spawn_err))
+    return
+  end
+  v1_proc = proc
+  plog("info", "starting OpenCode V1 server with " .. resolved_bin)
+  if ttt.set_timeout then
+    ttt.set_timeout(30000, function()
+      if not settled then
+        if v1_proc then pcall(function() v1_proc:kill() end) end
+        finish(false, "The OpenCode V1 server did not start listening within 30 seconds. " .. truncate(first_line(stderr_tail), 120))
+      end
+    end)
+  end
+end
+
+-- One V1 HTTP round trip. done(decoded, err, detail, status): decoded is
+-- the JSON body (nil for empty bodies such as 204), err/detail mirror the
+-- V2 transport's (message, decoded-error-table) so callers stay shared.
+local function v1_request(method, path, body, done)
+  local url = v1_base .. path
+  local function on_response(resp)
+    if not resp or resp.status == 0 or resp.error then
+      local err = "OpenCode request failed: " .. truncate(tostring(resp and resp.error or "no response"), 180)
+      plog("error", resolved_bin .. " " .. method .. " " .. path .. " failed: " .. err)
+      done(nil, err)
+      return
+    end
+    if resp.status >= 400 then
+      local detail, message
+      local ok, decoded = pcall(json.decode, resp.body or "")
+      if ok and type(decoded) == "table" then
+        detail = decoded
+        message = (type(decoded.data) == "table" and decoded.data.message) or decoded.message
+      end
+      local err = (type(message) == "string" and message ~= "")
+        and message or ("OpenCode request failed (HTTP " .. resp.status .. ").")
+      plog("error", resolved_bin .. " " .. method .. " " .. path .. " failed (HTTP " .. resp.status .. "): " .. err)
+      done(nil, err, detail, resp.status)
+      return
+    end
+    local decoded
+    if resp.body and resp.body ~= "" then
+      local ok, parsed = pcall(json.decode, resp.body)
+      if ok then decoded = parsed end
+    end
+    done(decoded, nil, nil, resp.status)
+  end
+  if method == "get" then
+    net.get_async(url, { headers = v1_headers() }, on_response)
+  else
+    net.post_async(url, { headers = v1_headers(), body = json.encode(body or {}) }, on_response)
+  end
+end
+
+-- dialog session id -> V1 instance directory, learned from list/create
+-- replies; prompt_async needs it to address the right instance.
+local v1_session_dirs = {}
+-- Limit of the last full session-list query: the dialog's Load-more
+-- request carries only our cursor token, so the page size is remembered.
+local v1_last_limit = 50
+
+local function api_v1(method, path, body, done)
+  local route, query = path:match("^([^?]+)%??(.*)$")
+  local params = parse_query(query)
+
+  if method == "get" and route == "/api/location" then
+    local directory = params["location[directory]"] or ""
+    v1_request("get", "/project/current?directory=" .. url_encode(directory), nil, function(project, err)
+      if type(project) ~= "table" or type(project.id) ~= "string" then
+        if err then done(nil, err) else done(nil, "Location not found.", { _tag = "LocationNotFoundError" }) end
+        return
+      end
+      -- V1 instances are per-directory, so the requested directory is the
+      -- project directory here (not the git worktree root).
+      done({ project = { id = project.id, directory = directory } })
+    end)
+    return
+  end
+
+  if method == "get" and route == "/api/session" then
+    local limit = tonumber(params.limit) or v1_last_limit
+    local start = tonumber(params.cursor) or 0
+    v1_last_limit = limit
+    -- /experimental/session lists across instance directories (the plain
+    -- /session list is per-directory); fetch one extra row to know
+    -- whether a next page exists, and mint the cursor as a plain offset.
+    local q = "/experimental/session?limit=" .. (limit + 1) .. "&start=" .. start
+    if params.parentID == "null" then q = q .. "&roots=true" end
+    if params.archived == "false" then q = q .. "&archived=false" end
+    v1_request("get", q, nil, function(sessions, err, detail)
+      if type(sessions) ~= "table" then
+        done(nil, err or "OpenCode returned no session list.", detail)
+        return
+      end
+      local data = {}
+      for _, session in ipairs(sessions) do
+        if #data >= limit then break end
+        if type(session) == "table" and type(session.id) == "string" then
+          if type(session.directory) == "string" then v1_session_dirs[session.id] = session.directory end
+          data[#data + 1] = {
+            id = session.id,
+            title = session.title,
+            projectID = session.projectID,
+            location = { directory = session.directory },
+          }
+        end
+      end
+      local cursor = {}
+      if #sessions > limit then cursor.next = tostring(start + limit) end
+      done({ data = data, cursor = cursor })
+    end)
+    return
+  end
+
+  if method == "post" and route == "/api/session" then
+    local directory = (type(body.location) == "table" and body.location.directory) or ""
+    local payload = {}
+    if body.title then payload.title = body.title end
+    v1_request("post", "/session?directory=" .. url_encode(directory), payload, function(session, err, detail)
+      if type(session) ~= "table" or type(session.id) ~= "string" then
+        done(nil, err or "OpenCode did not confirm session creation.", detail)
+        return
+      end
+      if type(session.directory) == "string" then v1_session_dirs[session.id] = session.directory end
+      done({ data = {
+        id = session.id,
+        title = session.title,
+        projectID = session.projectID,
+        location = { directory = session.directory },
+      } })
+    end)
+    return
+  end
+
+  local prompt_sid = method == "post" and route:match("^/api/session/([^/]+)/prompt$")
+  if prompt_sid then
+    local sid = url_decode(prompt_sid)
+    local text = body.text or (type(body.prompt) == "table" and body.prompt.text) or ""
+    local payload = { parts = { { type = "text", text = text } } }
+    if type(body.id) == "string" and body.id ~= "" then payload.messageID = body.id end
+    if #json.encode(payload) > 100 * 1024 then
+      done(nil, "Selection and prompt are too large. Try a smaller selection.")
+      return
+    end
+    local q = "/session/" .. url_encode(sid) .. "/prompt_async"
+    if v1_session_dirs[sid] then q = q .. "?directory=" .. url_encode(v1_session_dirs[sid]) end
+    v1_request("post", q, payload, function(_, err, detail)
+      if err then done(nil, err, detail); return end
+      done({ data = { id = sid } })
+    end)
+    return
+  end
+
+  done(nil, "Unsupported OpenCode V1 request: " .. method .. " " .. path)
+end
+
+local function api_v2(method, path, body, done)
   local args = { "api", method, path }
   if body then
     local data = json.encode(body)
@@ -95,6 +404,14 @@ local function api(method, path, body, done)
   end)
 end
 
+local function api(method, path, body, done)
+  if opencode_mode == "v1" then
+    api_v1(method, path, body, done)
+  else
+    api_v2(method, path, body, done)
+  end
+end
+
 -- True when the binary could not be started at all (TTT reports spawn
 -- failures with exit_code -1 and the OS error on stderr), as opposed to the
 -- CLI running and the request failing.
@@ -121,88 +438,187 @@ local function binary_version(binary, cb)
   if handle == nil then cb("") end
 end
 
+-- Classifies a binary by its --version output: V1 prints a bare "1.18.35",
+-- V2 prints "opencode v2.5.1". cb(kind, version) with kind "v1", "v2",
+-- "missing" (could not be started) or "unknown" (unparseable output --
+-- callers fall back to probing the `api` command, as before).
+local function classify_binary(binary, cb)
+  local handle = system.exec_async(binary, { "--version" },
+    { timeout_ms = 10000, max_output_bytes = 64 * 1024 }, function(result)
+      if spawn_not_found(result) then
+        cb("missing", "")
+        return
+      end
+      local version = result.exit_code == 0 and first_line(result.stdout) or ""
+      local major = tonumber(version:match("(%d+)%.%d+%.%d+"))
+      if major == 1 then
+        cb("v1", version)
+      elseif major and major >= 2 then
+        cb("v2", version)
+      else
+        cb("unknown", version)
+      end
+    end)
+  if handle == nil then cb("unknown", "") end
+end
+
 local opencode_resolved = false
 
 -- Resolves the OpenCode binary before the dialog opens: request_exec shows
 -- TTT's own approval dialog, which cannot be shown while ours is up. PATH
--- is tried first; when it misses (no binary, or a V1 binary without the
--- `api` command), the official install location under ~/.opencode/bin is
--- offered for approval instead. done(bin) on success, done(nil, message)
--- when no usable V2 binary exists; `why` explains the PATH failure for
--- that final message.
+-- is tried first. A V2 binary is used through `opencode api`; a V1 binary
+-- (no `api` command) is used through a spawned local server (api_v1), with
+-- a V2 binary at the official install location under ~/.opencode/bin
+-- preferred when approval for it is granted. done(bin) on success,
+-- done(nil, message) when no usable binary exists; `why` explains the
+-- PATH failure for that final message.
 local function ensure_opencode(done)
   if opencode_resolved then
     done(resolved_bin)
     return
   end
-  local function probe(binary, on_result)
+
+  local function use_v2(binary)
+    resolved_bin = binary
+    opencode_mode = "v2"
+    opencode_resolved = true
+    plog("info", "using OpenCode V2 at " .. binary)
+    done(binary)
+  end
+
+  local function use_v1(binary)
+    resolved_bin = binary
+    opencode_mode = "v1"
+    ensure_v1_server(function(ok, err)
+      if ok then
+        opencode_resolved = true
+        plog("info", "using OpenCode V1 at " .. binary)
+        done(binary)
+      else
+        opencode_mode = "v2"
+        done(nil, err)
+      end
+    end)
+  end
+
+  -- Probes the V2 `api` command. cb("v2") also covers "the binary runs but
+  -- the request failed" (a service/HTTP failure then surfaces on the real
+  -- request, as before); cb("v1") means it answered with V1 help text.
+  local function probe_v2(binary, cb)
     local handle, exec_err = system.exec_async(binary, { "api", "get", "/api/info" },
-      { timeout_ms = 15000, max_output_bytes = 1024 * 1024 }, on_result)
+      { timeout_ms = 15000, max_output_bytes = 1024 * 1024 }, function(result)
+        if result.exit_code == 0 or not (spawn_not_found(result) or looks_like_v1(result)) then
+          cb("v2")
+        elseif spawn_not_found(result) then
+          cb("missing")
+        else
+          cb("v1")
+        end
+      end)
     if handle == nil then
       done(nil, "OpenCode could not be started: " .. tostring(exec_err))
     end
   end
-  local function try_candidate(why)
+
+  -- Offers ~/.opencode/bin/opencode for approval. on_unavailable(message)
+  -- runs when the candidate cannot be used (no $HOME, no approval support,
+  -- denied, or not startable); message is the full report for the caller.
+  local function try_candidate(why, on_unavailable)
+    local function unavailable(reason)
+      local message = why .. reason
+      plog("warn", message)
+      on_unavailable(message)
+    end
     local ok_home, home = pcall(system.env, "HOME")
     if not ok_home or type(home) ~= "string" or home == "" then
-      done(nil, why .. "$HOME is not set, so the usual install location cannot be probed. Add opencode to the PATH of the shell that launches TTT.")
+      unavailable("$HOME is not set, so the usual install location cannot be probed. Add opencode to the PATH of the shell that launches TTT.")
       return
     end
     local candidate = home:gsub("/+$", "") .. "/.opencode/bin/opencode"
     local hint = "Add ~/.opencode/bin to the PATH of the shell that launches TTT."
     if not system.request_exec then
-      done(nil, why .. "TTT cannot approve a binary by path. " .. hint)
+      unavailable("TTT cannot approve a binary by path. " .. hint)
       return
     end
     plog("warn", why .. "Trying " .. candidate .. " instead.")
     local asked, req_err = system.request_exec(candidate, function(granted)
       if not granted then
-        done(nil, why .. "Access to " .. candidate .. " was denied. " .. hint)
+        unavailable("Access to " .. candidate .. " was denied. " .. hint)
         return
       end
-      probe(candidate, function(r2)
-        if r2.exit_code == 0 then
-          resolved_bin = candidate
-          opencode_resolved = true
-          plog("info", "using " .. candidate)
-          done(candidate)
-        elseif spawn_not_found(r2) then
-          done(nil, why .. "The approved binary at " .. candidate .. " could not be started (" .. truncate(first_line(r2.stderr), 120) .. "). " .. hint)
-        elseif looks_like_v1(r2) then
-          binary_version(candidate, function(v)
-            done(nil, why .. candidate .. " is also OpenCode V1" .. (v ~= "" and " (version " .. v .. ")" or "") .. ", which has no `api` command. Upgrade OpenCode to V2. " .. hint)
-          end)
+      local function candidate_failed_to_start()
+        unavailable("The approved binary at " .. candidate .. " could not be started. " .. hint)
+      end
+      classify_binary(candidate, function(kind)
+        if kind == "v1" then
+          use_v1(candidate)
+        elseif kind == "missing" then
+          candidate_failed_to_start()
         else
-          -- Runs and talks to a service; request failures surface as before.
-          resolved_bin = candidate
-          opencode_resolved = true
-          done(candidate)
+          probe_v2(candidate, function(cls)
+            if cls == "v2" then
+              use_v2(candidate)
+            elseif cls == "missing" then
+              candidate_failed_to_start()
+            else
+              use_v1(candidate)
+            end
+          end)
         end
       end)
     end)
     if asked == nil then
-      done(nil, why .. "Access to " .. candidate .. " could not be requested: " .. tostring(req_err) .. ". " .. hint)
+      unavailable("Access to " .. candidate .. " could not be requested: " .. tostring(req_err) .. ". " .. hint)
     end
   end
-  probe("opencode", function(result)
-    if result.exit_code == 0 then
-      opencode_resolved = true
-      done(resolved_bin)
-      return
-    end
-    if spawn_not_found(result) then
-      try_candidate("OpenCode was not found on TTT's PATH. ")
-      return
-    end
-    if looks_like_v1(result) then
-      binary_version("opencode", function(v)
-        try_candidate("OpenCode V2 is required, but `opencode` on TTT's PATH is V1" .. (v ~= "" and " (version " .. v .. ")" or "") .. ", which has no `api` command. ")
+
+  local function try_candidate_or_fail(why)
+    try_candidate(why, function(message) done(nil, message) end)
+  end
+
+  -- PATH already gave a usable V1 binary: a candidate V2 is preferred,
+  -- but any candidate failure just falls back to that V1 binary.
+  local function try_candidate_or_path_v1(why)
+    try_candidate(why, function(message)
+      plog("warn", message .. " Falling back to the V1 binary on PATH.")
+      use_v1("opencode")
+    end)
+  end
+
+  local function path_v1_why(version)
+    return "OpenCode V2 is preferred, but `opencode` on TTT's PATH is V1" .. (version ~= "" and " (version " .. version .. ")" or "") .. ", which has no `api` command. "
+  end
+
+  classify_binary("opencode", function(kind, version)
+    if kind == "v2" then
+      probe_v2("opencode", function(cls)
+        if cls == "v2" then
+          use_v2("opencode")
+        elseif cls == "missing" then
+          try_candidate_or_fail("OpenCode was not found on TTT's PATH. ")
+        else
+          try_candidate_or_path_v1(path_v1_why(version))
+        end
       end)
-      return
+    elseif kind == "v1" then
+      try_candidate_or_path_v1(path_v1_why(version))
+    elseif kind == "missing" then
+      try_candidate_or_fail("OpenCode was not found on TTT's PATH. ")
+    else
+      -- Unparseable --version: fall back to probing `api` (the pre-V1
+      -- behaviour), classifying a help-text answer as V1.
+      probe_v2("opencode", function(cls)
+        if cls == "v2" then
+          use_v2("opencode")
+        elseif cls == "missing" then
+          try_candidate_or_fail("OpenCode was not found on TTT's PATH. ")
+        else
+          binary_version("opencode", function(v)
+            try_candidate_or_path_v1(path_v1_why(v))
+          end)
+        end
+      end)
     end
-    -- The binary runs; a service/HTTP failure surfaces on the real request.
-    opencode_resolved = true
-    done(resolved_bin)
   end)
 end
 
@@ -235,12 +651,6 @@ if ok_events and events and events.on and ttt.set_timeout then
     if ev.key == "Ctrl-C" then capture(read_clipboard(), 1) end
     return false
   end)
-end
-
-local function process_cwd()
-  local ok, pwd = pcall(system.env, "PWD")
-  if ok and type(pwd) == "string" and pwd:sub(1, 1) == "/" then return pwd end
-  return nil
 end
 
 local function ask_selection_inner(from_clipboard)
@@ -431,10 +841,17 @@ local function ask_selection_inner(from_clipboard)
     end
     local session = { id = draft.session_id, title = session_title(), location = { directory = project.directory } }
     api("post", "/api/session", session, function(response, err)
-      if not response or type(response.data) ~= "table" or response.data.id ~= draft.session_id then
+      if not response or type(response.data) ~= "table" or type(response.data.id) ~= "string" or response.data.id == "" then
         sending = false
         update((err or "OpenCode did not confirm session creation.") .. " Send again to retry.")
         return
+      end
+      if response.data.id ~= draft.session_id then
+        -- V1 assigns the session id server-side (the requested one is
+        -- ignored); adopt the server's id so the prompt below targets
+        -- the session that was actually created.
+        plog("info", "OpenCode assigned session " .. response.data.id .. " (requested " .. draft.session_id .. ")")
+        draft.session_id = response.data.id
       end
       new_session_created = true
       send()
