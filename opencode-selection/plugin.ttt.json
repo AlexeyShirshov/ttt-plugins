@@ -2,7 +2,7 @@
   "name": "opencode-selection",
   "displayName": "OpenCode",
   "description": "Send an editor selection and prompt to an OpenCode session",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "entry": "init.lua",
   "api": 1,
   "permissions": {
@@ -11,6 +11,7 @@
     "editor.read": true,
     "clipboard.read": true,
     "system.exec": ["opencode"],
-    "system.env": true
+    "system.env": true,
+    "network.http": ["127.0.0.1"]
   }
 }
