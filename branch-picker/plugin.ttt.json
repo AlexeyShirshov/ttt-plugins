@@ -1,0 +1,15 @@
+{
+  "name": "branch-picker",
+  "displayName": "Branch Picker",
+  "description": "List Git branches with sort, filter, worktree status, and sizes; switch branches from a dialog",
+  "version": "0.1.0",
+  "entry": "init.lua",
+  "api": 1,
+  "permissions": {
+    "commands": true,
+    "keybindings": true,
+    "editor.read": true,
+    "input": true,
+    "system.exec": ["git", "du"]
+  }
+}
