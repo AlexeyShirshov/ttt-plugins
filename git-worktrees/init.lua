@@ -52,7 +52,7 @@ local function legacy_porcelain(output)
   return table.concat(records)
 end
 
-local function open_worktree(path)
+local function open_worktree(path, reopen_path)
   if path:find("%c") or path:match("%s$") then
     ttt.notify("TTT's folder picker cannot open this path as written.", "error")
     return
@@ -79,6 +79,11 @@ local function open_worktree(path)
       else
         busy = false
         if result and result.workspaces and result.workspaces[1] == path then
+          -- TTT's status-bar branch follows the active file, and Open Folder
+          -- leaves the old worktree's tabs untouched, so the branch would
+          -- stay stale until another file is opened. Reopen the active
+          -- file's counterpart in the new checkout to retarget it at once.
+          if reopen_path and ttt.open_file then ttt.open_file(reopen_path) end
           ttt.notify("Opened worktree: " .. path)
         else
           ttt.notify("TTT did not open the selected worktree.", "error")
@@ -225,7 +230,7 @@ local function show_table(entries, current, directory, session)
     }
   end
 
-  local panel, closed, pending_removal
+  local panel, closed, pending_removal, opening
   local active = {}
   local function order_rows()
     table.sort(visible, function(a, b)
@@ -265,12 +270,83 @@ local function show_table(entries, current, directory, session)
   end
 
   local function activate(entry)
-    if busy or not entry or entry.removed then return end
+    if busy or opening or not entry or entry.removed then return end
     if entry.bare or entry.prunable then
       ttt.notify("This entry is not an available worktree.", "warn")
       return
     end
-    open_worktree(entry.path)
+    -- File to reopen after the switch so TTT's status-bar branch (which
+    -- follows the active file) retargets to the new worktree at once: the
+    -- active file's counterpart when it exists there, otherwise an anchor
+    -- file from the target checkout. Without either, the old worktree's
+    -- tab stays active and the branch remains stale.
+    local target = entry.path:gsub("/+$", "")
+    local active_file, root = session.active_file, current and current:gsub("/+$", "")
+    local has_active = root and entry.path ~= current and active_file and active_file ~= root
+      and contains_path(root, active_file)
+    if not has_active then
+      open_worktree(entry.path)
+      return
+    end
+    local candidate = target .. "/" .. active_file:sub(#root + 2)
+    local function open_with(reopen_path)
+      opening = false
+      open_worktree(entry.path, reopen_path)
+    end
+    local function open_plain()
+      opening = false
+      open_worktree(entry.path)
+    end
+    local function check_regular(path, callback)
+      system.exec_async("stat", { "-c", "%F", "--", path }, {
+        timeout_ms = 3000, max_output_bytes = 4096, env = { LC_ALL = "C" },
+      }, function(result)
+        if closed then opening = false return end
+        local kind = result.stdout:match("^([^\n]+)")
+        callback(result.exit_code == 0 and kind
+          and (kind:match("^regular") or kind == "symbolic link") or false)
+      end)
+    end
+    local function find_anchor()
+      system.exec_async("git", { "-C", entry.path, "ls-files", "-z", "--cached" }, {
+        timeout_ms = 5000, max_output_bytes = 2 * 1024 * 1024, env = { LC_ALL = "C" },
+      }, function(result)
+        if closed then opening = false return end
+        local files = {}
+        if result.exit_code == 0 then
+          for file in result.stdout:gmatch("[^%z]+") do files[#files + 1] = file end
+        end
+        local anchor
+        for _, name in ipairs({ "README.md", "README.rst", "README.txt", "README", "readme.md" }) do
+          for _, file in ipairs(files) do
+            if file == name then anchor = file break end
+          end
+          if anchor then break end
+        end
+        if not anchor then
+          local binary_ext = {
+            png = true, jpg = true, jpeg = true, gif = true, ico = true, pdf = true,
+            zip = true, gz = true, tar = true, bin = true, exe = true, dll = true, so = true,
+          }
+          for _, file in ipairs(files) do
+            local ext = file:lower():match("%.([^%.]+)$")
+            if not ext or not binary_ext[ext] then anchor = file break end
+          end
+        end
+        if not anchor then
+          open_plain()
+          return
+        end
+        local anchor_path = target .. "/" .. anchor
+        check_regular(anchor_path, function(ok)
+          if ok then open_with(anchor_path) else open_plain() end
+        end)
+      end)
+    end
+    opening = true
+    check_regular(candidate, function(ok)
+      if ok then open_with(candidate) else find_anchor() end
+    end)
   end
 
   local function copy_text(text, what)
