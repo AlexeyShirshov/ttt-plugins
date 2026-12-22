@@ -20,6 +20,11 @@ inspect worktrees and uses Git to remove them.
 1. Open a Git checkout in TTT.
 2. Press `Ctrl+K`, then `W`, or run **Switch worktree** from the command palette.
 3. Select a worktree and press `Enter` to open it in the current TTT window.
+   If a file from the current worktree is active, that file is reopened at the
+   same relative path in the selected worktree; if it does not exist there,
+   the target's `README` (or its first tracked file) is opened instead. Either
+   way the status bar's branch updates immediately instead of after the next
+   file is opened. The previously active tab stays open in the tab bar.
 
 The scrollable table shows the branch, status, commit, size, creation time,
 last modification time, removal eligibility, and path. It opens with the most
