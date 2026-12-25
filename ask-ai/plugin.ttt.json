@@ -1,0 +1,19 @@
+{
+  "name": "ask-ai",
+  "displayName": "Ask AI",
+  "description": "Send an editor selection and prompt to OpenCode, Codex, or Claude Code",
+  "version": "0.5.0",
+  "entry": "init.lua",
+  "api": 1,
+  "permissions": {
+    "commands": true,
+    "keybindings": true,
+    "editor.read": true,
+    "clipboard.read": true,
+    "storage": true,
+    "system.exec": ["opencode", "claude", "codex", "python3"],
+    "system.env": true,
+    "terminal.control": true,
+    "network.http": ["127.0.0.1"]
+  }
+}
